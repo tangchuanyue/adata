@@ -10,8 +10,87 @@
 
 import threading
 import time
+from urllib.parse import urlparse
+from collections import defaultdict, deque
 
 import requests
+
+
+class RateLimiter:
+    """
+    域名级别的频率限制器
+    默认每个域名每分钟最多30次请求
+    """
+    _instance = None
+    _instance_lock = threading.Lock()
+    
+    DEFAULT_REQUESTS_PER_MINUTE = 30
+    
+    def __new__(cls):
+        if cls._instance is None:
+            with cls._instance_lock:
+                if cls._instance is None:
+                    cls._instance = super().__new__(cls)
+                    cls._instance._init()
+        return cls._instance
+    
+    def _init(self):
+        # 存储每个域名的请求时间戳队列 {domain: deque([timestamp, ...])}
+        self._domain_requests = defaultdict(deque)
+        # 存储每个域名的自定义限制 {domain: requests_per_minute}
+        self._domain_limits = {}
+        self._lock = threading.Lock()
+    
+    def set_limit(self, domain: str, requests_per_minute: int):
+        """
+        设置指定域名的频率限制
+        :param domain: 域名，如 'push2his.eastmoney.com'
+        :param requests_per_minute: 每分钟最大请求次数
+        """
+        with self._lock:
+            self._domain_limits[domain] = requests_per_minute
+    
+    def get_limit(self, domain: str) -> int:
+        """
+        获取指定域名的频率限制
+        """
+        return self._domain_limits.get(domain, self.DEFAULT_REQUESTS_PER_MINUTE)
+    
+    def acquire(self, url: str):
+        """
+        获取请求许可，如果超过频率限制则等待
+        :param url: 请求的URL
+        """
+        domain = urlparse(url).netloc
+        if not domain:
+            return
+        
+        limit = self.get_limit(domain)
+        window_seconds = 60  # 1分钟窗口
+        
+        with self._lock:
+            now = time.time()
+            request_queue = self._domain_requests[domain]
+            
+            # 清理窗口外的旧记录
+            cutoff_time = now - window_seconds
+            while request_queue and request_queue[0] < cutoff_time:
+                request_queue.popleft()
+            
+            # 如果当前请求数已达到限制，需要等待
+            if len(request_queue) >= limit:
+                # 计算需要等待的时间（直到最早的请求超出窗口）
+                wait_time = request_queue[0] + window_seconds - now
+                if wait_time > 0:
+                    time.sleep(wait_time)
+                    # 等待后重新获取当前时间并清理
+                    now = time.time()
+                    cutoff_time = now - window_seconds
+                    while request_queue and request_queue[0] < cutoff_time:
+                        request_queue.popleft()
+            
+            # 记录当前请求时间
+            request_queue.append(now)
 
 
 class SunProxy(object):
@@ -45,6 +124,15 @@ class SunRequests(object):
     def __init__(self, sun_proxy: SunProxy = None) -> None:
         super().__init__()
         self.sun_proxy = sun_proxy
+        self._rate_limiter = RateLimiter()
+
+    def set_rate_limit(self, domain: str, requests_per_minute: int):
+        """
+        设置指定域名的请求频率限制
+        :param domain: 域名，如 'push2his.eastmoney.com' 或 'eastmoney.com'
+        :param requests_per_minute: 每分钟最大请求次数
+        """
+        self._rate_limiter.set_limit(domain, requests_per_minute)
 
     def request(self, method='get', url=None, times=3, retry_wait_time=1588, proxies=None, wait_time=None, **kwargs):
         """
@@ -58,6 +146,10 @@ class SunRequests(object):
         :param kwargs: 其它 requests 参数，用法相同
         :return: res
         """
+        # 0. 频率限制检查
+        if url:
+            self._rate_limiter.acquire(url)
+        
         # 1. 获取设置代理
         proxies = self.__get_proxies(proxies)
         # 2. 请求数据结果
